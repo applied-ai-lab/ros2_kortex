@@ -22,9 +22,13 @@
  */
 //----------------------------------------------------------------------
 
+#include <pthread.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -48,6 +52,70 @@ std::int64_t steadyNowNs()
            std::chrono::steady_clock::now().time_since_epoch())
     .count();
 }
+
+// SCHED_FIFO priority of the Kortex UDP receive thread: above the arm NIC's IRQ threads (80, control
+// NUC frank-rt-tuning.sh), below the controller manager's loop (90), which is blocked in Refresh
+// whenever this thread has a reply to deliver.
+constexpr int kUdpReceivePriority = 85;
+
+// While alive, the calling thread runs on one CPU at SCHED_FIFO `priority`; its previous affinity
+// and scheduling come back on destruction. A thread started in between (std::thread inherits both)
+// keeps them: that is how the Kortex API's UDP receive thread, created inside
+// TransportClientUdp::connect, ends up on the arm's real-time CPU.
+class ScopedRealtimeThread
+{
+public:
+  ScopedRealtimeThread(int cpu, int priority) : self_{pthread_self()}
+  {
+    if (cpu < 0 || cpu >= CPU_SETSIZE)
+    {
+      error_ = "CPU " + std::to_string(cpu) + " out of range";
+      return;
+    }
+    if (
+      pthread_getaffinity_np(self_, sizeof(saved_cpus_), &saved_cpus_) != 0 ||
+      pthread_getschedparam(self_, &saved_policy_, &saved_param_) != 0)
+    {
+      error_ = "cannot read this thread's affinity and scheduling";
+      return;
+    }
+    saved_ = true;
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    CPU_SET(cpu, &cpus);
+    if (const int e = pthread_setaffinity_np(self_, sizeof(cpus), &cpus); e != 0)
+    {
+      error_ = "CPU " + std::to_string(cpu) + ": " + std::strerror(e);
+      return;
+    }
+    sched_param param{};
+    param.sched_priority = priority;
+    if (const int e = pthread_setschedparam(self_, SCHED_FIFO, &param); e != 0)
+    {
+      error_ = "SCHED_FIFO " + std::to_string(priority) + ": " + std::strerror(e);
+    }
+  }
+  ~ScopedRealtimeThread()
+  {
+    if (saved_)
+    {
+      pthread_setschedparam(self_, saved_policy_, &saved_param_);
+      pthread_setaffinity_np(self_, sizeof(saved_cpus_), &saved_cpus_);
+    }
+  }
+  ScopedRealtimeThread(const ScopedRealtimeThread &) = delete;
+  ScopedRealtimeThread & operator=(const ScopedRealtimeThread &) = delete;
+
+  const std::string & error() const { return error_; }
+
+private:
+  pthread_t self_;
+  bool saved_{false};
+  cpu_set_t saved_cpus_{};
+  int saved_policy_{};
+  sched_param saved_param_{};
+  std::string error_;
+};
 }  // namespace
 
 namespace kortex_driver
@@ -197,9 +265,46 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
 
   RCLCPP_INFO_STREAM(LOGGER, "Connecting to robot at " << robot_ip);
 
+  // rt_cpu (optional): the UDP receive thread goes to the arm's real-time CPU at SCHED_FIFO. Every
+  // blocking Refresh in the control loop waits for it, so it must not queue behind other threads.
+  // Only the UDP connect runs there; the TCP and session threads keep this thread's CPUs and policy.
+  int rt_cpu = -1;
+  if (const auto it = info_.hardware_parameters.find("rt_cpu");
+      it != info_.hardware_parameters.end() && !it->second.empty())
+  {
+    try
+    {
+      rt_cpu = std::stoi(it->second);
+    }
+    catch (const std::exception &)
+    {
+      RCLCPP_ERROR(LOGGER, "rt_cpu '%s' is not a CPU number!", it->second.c_str());
+      return CallbackReturn::ERROR;
+    }
+  }
+
   // connections
   transport_tcp_.connect(robot_ip, port);
-  transport_udp_realtime_.connect(robot_ip, port_realtime);
+  if (rt_cpu >= 0)
+  {
+    ScopedRealtimeThread realtime(rt_cpu, kUdpReceivePriority);
+    transport_udp_realtime_.connect(robot_ip, port_realtime);
+    if (realtime.error().empty())
+    {
+      RCLCPP_INFO(
+        LOGGER, "Kortex UDP receive thread: CPU %d, SCHED_FIFO %d", rt_cpu, kUdpReceivePriority);
+    }
+    else
+    {
+      RCLCPP_WARN(
+        LOGGER, "Kortex UDP receive thread not fully real-time (%s); arm loop timing may suffer",
+        realtime.error().c_str());
+    }
+  }
+  else
+  {
+    transport_udp_realtime_.connect(robot_ip, port_realtime);
+  }
 
   // Set session data connection information
   auto create_session_info = k_api::Session::CreateSessionInfo();
